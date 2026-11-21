@@ -17,6 +17,7 @@ pub struct ConnectionDialog {
 #[derive(Debug, Clone)]
 pub enum DialogMessage {
     DialogNameField(InputFieldMessage),
+    DialogGroupField(InputFieldMessage),
     DialogHostField(InputFieldMessage),
     DialogPortField(InputFieldMessage),
     DialogUserField(InputFieldMessage),
@@ -32,6 +33,7 @@ pub enum DialogMessage {
 #[derive(Debug, Clone)]
 pub struct Form {
     name: InputField,
+    group: InputField,
     host: InputField,
     port: InputField,
     user: InputField,
@@ -47,6 +49,11 @@ impl Form {
                 .label(String::from("Connection Name"))
                 .value(cfg.name.clone())
                 .secure(false),
+
+            group: InputField::default()
+                .placeholder(String::from("Group (optional)"))
+                .label(String::from("Group"))
+                .value(cfg.group.unwrap_or_default()),
 
             host: InputField::default()
                 .placeholder(String::from("localhost"))
@@ -132,8 +139,18 @@ impl ConnectionDialog {
             return Err("Database cannot be empty.".to_string());
         }
 
+        let group = {
+            let trimmed = self.form.group.value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
         let mut cfg = ConnectionConfig::new(
             self.form.name.value.trim().to_string(),
+            group,
             self.form.host.value.trim().to_string(),
             port,
             self.form.user.value.trim().to_string(),
@@ -162,7 +179,11 @@ impl ConnectionDialog {
         let mut form = column![
             text(title_str).size(18),
             iced::widget::rule::horizontal(1),
-            self.form.name.view().map(DialogMessage::DialogNameField),
+            row![
+                self.form.name.view().map(DialogMessage::DialogNameField),
+                self.form.group.view().map(DialogMessage::DialogGroupField),
+            ]
+            .spacing(12),
             row![
                 self.form.host.view().map(DialogMessage::DialogHostField),
                 self.form.port.view().map(DialogMessage::DialogPortField),
@@ -226,6 +247,10 @@ impl ConnectionDialog {
         match message {
             DialogMessage::DialogNameField(msg) => {
                 self.form.name.update(msg);
+                Task::none()
+            }
+            DialogMessage::DialogGroupField(msg) => {
+                self.form.group.update(msg);
                 Task::none()
             }
             DialogMessage::DialogHostField(msg) => {

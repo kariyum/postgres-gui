@@ -8,6 +8,8 @@ use uuid::Uuid;
 pub struct ConnectionConfig {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub group: Option<String>,
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -26,6 +28,7 @@ pub enum Message {
 impl ConnectionConfig {
     pub fn new(
         name: String,
+        group: Option<String>,
         host: String,
         port: u16,
         user: String,
@@ -35,6 +38,7 @@ impl ConnectionConfig {
         Self {
             id: Uuid::new_v4().to_string(),
             name,
+            group,
             host,
             port,
             user,
@@ -119,6 +123,7 @@ impl Default for ConnectionConfig {
         Self {
             id: Uuid::new_v4().to_string(),
             name: String::from("Connection Name"),
+            group: None,
             host: String::from("localhost"),
             port: 5432,
             user: String::from("postgres"),

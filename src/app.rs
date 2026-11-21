@@ -6,7 +6,7 @@ use iced::futures::channel::mpsc::Sender;
 use iced::keyboard::key::Named;
 use iced::widget::space::horizontal;
 use iced::widget::{
-    Column, button, column, container, mouse_area, row, rule, scrollable, svg, text,
+    Column, Row, button, column, container, mouse_area, row, rule, scrollable, svg, text,
 };
 use iced::widget::{pane_grid, space};
 use iced::{Border, Color, Element, Length, Point, Task, Theme, alignment, border};
@@ -896,27 +896,92 @@ impl App {
 
     fn view_configs(&self) -> Element<'_, Message> {
         if self.app_config.connections.is_empty() {
-            button("Add Connection")
-                .on_press(Message::AddConnection)
-                .padding([8, 12])
-                .width(Length::Fill)
-                .into()
-        } else {
-            scrollable(
-                Column::from_vec(
-                    self.app_config
-                        .connections
-                        .iter()
-                        .map(|item| item.view().map(Message::ConnectionConfig).into())
-                        .collect(),
-                )
-                .spacing(12),
+            return container(
+                button("Add Connection")
+                    .on_press(Message::AddConnection)
+                    .padding([8, 12])
+                    .width(Length::Fill),
             )
-            .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new().width(4).scroller_width(4),
-            ))
-            .into()
+            .width(Length::Fixed(400.0))
+            .into();
         }
+
+        let mut named_groups: Vec<(&str, Vec<&connection_config::ConnectionConfig>)> = Vec::new();
+        let mut ungrouped: Vec<&connection_config::ConnectionConfig> = Vec::new();
+
+        for cfg in &self.app_config.connections {
+            match cfg.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+                Some(group_name) => {
+                    if let Some((_, items)) = named_groups
+                        .iter_mut()
+                        .find(|(name, _)| *name == group_name)
+                    {
+                        items.push(cfg);
+                    } else {
+                        named_groups.push((group_name, vec![cfg]));
+                    }
+                }
+                None => ungrouped.push(cfg),
+            }
+        }
+
+        let has_groups = !named_groups.is_empty();
+        let mut groups: Vec<(Option<&str>, Vec<&connection_config::ConnectionConfig>)> =
+            named_groups
+                .into_iter()
+                .map(|(name, items)| (Some(name), items))
+                .collect();
+
+        if !ungrouped.is_empty() {
+            groups.push((has_groups.then_some("Ungrouped"), ungrouped));
+        }
+
+        let col_width = if groups.len() == 1 { 400.0 } else { 260.0 };
+
+        let group_columns: Vec<Element<'_, Message>> = groups
+            .into_iter()
+            .map(|(title, items)| {
+                let list = scrollable(
+                    Column::from_vec(
+                        items
+                            .into_iter()
+                            .map(|item| item.view().map(Message::ConnectionConfig))
+                            .collect(),
+                    )
+                    .spacing(12),
+                )
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                ));
+
+                let mut col = Column::new().spacing(8).width(Length::Fixed(col_width));
+                if let Some(title) = title {
+                    col = col
+                        .push(
+                            text(title)
+                                .size(13)
+                                .font(iced::Font {
+                                    weight: iced::font::Weight::Semibold,
+                                    ..iced::Font::DEFAULT
+                                })
+                                .style(text::secondary),
+                        )
+                        .push(rule::horizontal(1));
+                }
+                col = col.push(container(list).height(Length::Fit.max(400.0)));
+                col.into()
+            })
+            .collect();
+
+        scrollable(
+            Row::from_vec(group_columns)
+                .spacing(20)
+                .align_y(iced::Alignment::Start),
+        )
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(4).scroller_width(4),
+        ))
+        .into()
     }
 
     fn view_welcome(&self) -> Element<'_, Message> {
@@ -930,9 +995,7 @@ impl App {
                     text("PostgreSQL client").size(18).style(text::secondary),
                 ],
                 container(rule::horizontal(1)).width(400),
-                container(self.view_configs())
-                    .width(Length::Fit.max(400.0))
-                    .height(Length::Fit.max(400.0))
+                container(self.view_configs()).padding([0, 24]),
             ]
             .spacing(10)
             .align_x(iced::Alignment::Center),
