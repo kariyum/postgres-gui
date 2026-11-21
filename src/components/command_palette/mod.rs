@@ -15,17 +15,26 @@ pub struct CommandPalette {
     stage: Stage,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum ConnectionTarget {
+    OpenQueryEditor,
+    Edit,
+}
+
 #[derive(Debug, Clone)]
 enum Stage {
     Commands(CommandList),
-    Connections(ConnectionPicker),
+    Connections(ConnectionPicker, ConnectionTarget),
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Toggle,
     Hide,
-    ShowConnections(Vec<ConnectionConfig>),
+    ShowConnections {
+        connections: Vec<ConnectionConfig>,
+        target: ConnectionTarget,
+    },
     Event(Event),
     CommandList(command_list::Message),
     ConnectionPicker(connection_picker::Message),
@@ -34,8 +43,9 @@ pub enum Message {
 #[derive(Debug, Clone)]
 pub enum Event {
     ExploreSchema,
-    ConnectionsRequested,
+    ConnectionsRequested(ConnectionTarget),
     ConnectionSelected(ConnectionConfig),
+    EditConnection(ConnectionConfig),
 }
 
 impl Default for CommandPalette {
@@ -51,7 +61,7 @@ impl CommandPalette {
     pub fn view(&self) -> Option<Element<'_, Message>> {
         self.is_visible.then(|| match &self.stage {
             Stage::Commands(list) => list.view().map(Message::CommandList),
-            Stage::Connections(picker) => picker.view().map(Message::ConnectionPicker),
+            Stage::Connections(picker, _) => picker.view().map(Message::ConnectionPicker),
         })
     }
 
@@ -70,9 +80,12 @@ impl CommandPalette {
                 Task::none()
             }
             Message::Event(_) => Task::none(),
-            Message::ShowConnections(connections) => {
+            Message::ShowConnections {
+                connections,
+                target,
+            } => {
                 self.is_visible = true;
-                self.stage = Stage::Connections(ConnectionPicker::new(connections));
+                self.stage = Stage::Connections(ConnectionPicker::new(connections), target);
                 operation::focus(Id::new(connection_picker::INPUT_ID))
             }
             Message::CommandList(command_list::Message::Run(action)) => self.run_command(action),
@@ -84,11 +97,20 @@ impl CommandPalette {
             }
             Message::CommandList(message) => match &mut self.stage {
                 Stage::Commands(list) => list.update(message).map(Message::CommandList),
-                Stage::Connections(_) => Task::none(),
+                Stage::Connections(_, _) => Task::none(),
             },
             Message::ConnectionPicker(connection_picker::Message::Selected(connection)) => {
+                let event = match &self.stage {
+                    Stage::Connections(_, ConnectionTarget::OpenQueryEditor) => {
+                        Event::ConnectionSelected(connection)
+                    }
+                    Stage::Connections(_, ConnectionTarget::Edit) => {
+                        Event::EditConnection(connection)
+                    }
+                    Stage::Commands(_) => return Task::none(),
+                };
                 self.hide();
-                Task::done(Message::Event(Event::ConnectionSelected(connection)))
+                Task::done(Message::Event(event))
             }
             Message::ConnectionPicker(connection_picker::Message::Palette(
                 palette::PaletteMessage::Close,
@@ -97,7 +119,9 @@ impl CommandPalette {
                 Task::none()
             }
             Message::ConnectionPicker(message) => match &mut self.stage {
-                Stage::Connections(picker) => picker.update(message).map(Message::ConnectionPicker),
+                Stage::Connections(picker, _) => {
+                    picker.update(message).map(Message::ConnectionPicker)
+                }
                 Stage::Commands(_) => Task::none(),
             },
         }
@@ -109,9 +133,12 @@ impl CommandPalette {
                 self.hide();
                 Task::done(Message::Event(Event::ExploreSchema))
             }
-            CommandAction::OpenConnectionQueryEditor => {
-                Task::done(Message::Event(Event::ConnectionsRequested))
-            }
+            CommandAction::OpenConnectionQueryEditor => Task::done(Message::Event(
+                Event::ConnectionsRequested(ConnectionTarget::OpenQueryEditor),
+            )),
+            CommandAction::EditConnections => Task::done(Message::Event(
+                Event::ConnectionsRequested(ConnectionTarget::Edit),
+            )),
             CommandAction::Settings => Task::none(),
             CommandAction::Quit => todo!(),
             CommandAction::ToggleAssistant => todo!(),

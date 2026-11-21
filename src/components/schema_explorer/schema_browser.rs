@@ -234,6 +234,11 @@ impl SchemaBrowser {
         &self.connection
     }
 
+    pub fn set_connection(&mut self, connection: String) {
+        self.connection = connection.clone();
+        self.schema.connection = connection;
+    }
+
     pub fn is_loading(&self) -> bool {
         self.loading
     }

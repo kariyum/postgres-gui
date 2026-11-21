@@ -92,6 +92,23 @@ impl SchemaExplorer {
         matches!(self.stage, Stage::Browse(_))
     }
 
+    pub fn sync_connections(&mut self, names: Vec<String>, renamed: Option<(&str, &str)>) {
+        self.names = names;
+        if self.picker.is_some() {
+            self.picker = Some(ConnectionPicker::new(self.names.clone()));
+        }
+        if let Stage::Browse(browser) = &mut self.stage {
+            if let Some((old_name, new_name)) = renamed {
+                if browser.connection() == old_name {
+                    browser.set_connection(new_name.to_string());
+                }
+            }
+            if !self.names.iter().any(|name| name == browser.connection()) {
+                self.stage = Stage::Empty;
+            }
+        }
+    }
+
     pub fn update(&mut self, message: SchemaExplorerMessage) -> Task<SchemaExplorerMessage> {
         match message {
             SchemaExplorerMessage::ConnectionPalette(PaletteMessage::Close) => {

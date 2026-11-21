@@ -150,7 +150,10 @@ impl App {
                 }
             }
             Message::Editor(editor::Message::NewRequested) => Task::done(Message::CommandPalette(
-                command_palette::Message::ShowConnections(self.app_config.connections.clone()),
+                command_palette::Message::ShowConnections {
+                    connections: self.app_config.connections.clone(),
+                    target: command_palette::ConnectionTarget::OpenQueryEditor,
+                },
             )),
             Message::Editor(msg) => self.editor.update(msg).map(Message::Editor),
             Message::AddConnection => Task::done(Message::CloseMenu)
@@ -338,12 +341,18 @@ impl App {
                     Task::done(Message::DialogMessage(DialogMessage::OpenEdit(cfg)))
                 }
                 connection_config::Message::Duplicate(cfg) => {
-                    self.app_config
+                    let duplicated = connection_config::ConnectionConfig {
+                        id: Uuid::new_v4().to_string(),
+                        ..cfg
+                    };
+                    self.app_config.connections.push(duplicated.clone());
+                    let names = self
+                        .app_config
                         .connections
-                        .push(connection_config::ConnectionConfig {
-                            id: Uuid::new_v4().to_string(),
-                            ..cfg.clone()
-                        });
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect();
+                    self.schema_explorer.sync_connections(names, None);
                     let config = self.app_config.clone();
                     let tx_opt = self.database_keeper_actor_tx.clone();
                     Task::batch([
@@ -351,7 +360,9 @@ impl App {
                             Task::perform(
                                 async move {
                                     tx.send(DatabaseKeeperMessage::ConnectionAction(
-                                        database_keeper::ConnectionAction::Add { config: cfg },
+                                        database_keeper::ConnectionAction::Add {
+                                            config: duplicated,
+                                        },
                                     ))
                                     .await
                                     .context("send config to database keeper")
@@ -394,6 +405,13 @@ impl App {
                     {
                         self.app_config.connections.remove(index);
                     }
+                    let names = self
+                        .app_config
+                        .connections
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect();
+                    self.schema_explorer.sync_connections(names, None);
                     let tx_opt = self.database_keeper_actor_tx.clone();
                     Task::batch([
                         if let Some(mut tx) = tx_opt {
@@ -421,16 +439,31 @@ impl App {
             },
             Message::DialogMessage(connection_dialog::DialogMessage::DialogSaved(config)) => {
                 // if exists update otherwise add
-                if let Some(index) = self
+                let old_name = if let Some(index) = self
                     .app_config
                     .connections
                     .iter()
                     .position(|cfg| cfg.id == config.id)
                 {
+                    let old = self.app_config.connections[index].name.clone();
                     self.app_config.connections[index] = config.clone();
+                    Some(old)
                 } else {
                     self.app_config.connections.push(config.clone());
+                    None
                 };
+                self.editor.update_connection(&config);
+                let names = self
+                    .app_config
+                    .connections
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect();
+                let renamed = old_name
+                    .as_deref()
+                    .filter(|old| *old != config.name.as_str())
+                    .map(|old| (old, config.name.as_str()));
+                self.schema_explorer.sync_connections(names, renamed);
                 let tx_opt = self.database_keeper_actor_tx.clone();
                 Task::batch([
                     if let Some(mut tx) = tx_opt {
@@ -585,10 +618,18 @@ impl App {
     fn handle_command_palette_event(&mut self, event: command_palette::Event) -> Task<Message> {
         match event {
             command_palette::Event::ExploreSchema => self.open_schema_explorer(),
-            command_palette::Event::ConnectionsRequested => Task::done(Message::CommandPalette(
-                command_palette::Message::ShowConnections(self.app_config.connections.clone()),
-            )),
+            command_palette::Event::ConnectionsRequested(target) => {
+                Task::done(Message::CommandPalette(
+                    command_palette::Message::ShowConnections {
+                        connections: self.app_config.connections.clone(),
+                        target,
+                    },
+                ))
+            }
             command_palette::Event::ConnectionSelected(config) => self.open_query_editor(config),
+            command_palette::Event::EditConnection(config) => {
+                Task::done(Message::DialogMessage(DialogMessage::OpenEdit(config)))
+            }
         }
     }
 

@@ -231,12 +231,31 @@ impl DatabaseKeeper {
             ConnectionAction::Delete { config } => {
                 if let Some(index) = self.configs.iter().position(|cfg| cfg.id == config.id) {
                     let removed = self.configs.remove(index);
-                    self.pools.remove(&removed.name);
+                    if let Some(pool) = self.pools.remove(&removed.name) {
+                        tokio::spawn(async move {
+                            pool.close().await;
+                        });
+                    }
                     self.schemas.retain(|s| s.connection != removed.name);
                 }
             }
             ConnectionAction::Add { config } => {
                 if let Some(index) = self.configs.iter().position(|cfg| cfg.id == config.id) {
+                    let old_name = self.configs[index].name.clone();
+                    if let Some(pool) = self.pools.remove(&old_name) {
+                        tokio::spawn(async move {
+                            pool.close().await;
+                        });
+                    }
+                    if old_name != config.name {
+                        if let Some(pool) = self.pools.remove(&config.name) {
+                            tokio::spawn(async move {
+                                pool.close().await;
+                            });
+                        }
+                    }
+                    self.schemas
+                        .retain(|s| s.connection != old_name && s.connection != config.name);
                     self.configs[index] = config;
                 } else {
                     self.configs.push(config);

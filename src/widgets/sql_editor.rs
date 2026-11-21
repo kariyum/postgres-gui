@@ -5,15 +5,17 @@
 //! * [`SqlEditor`] is the widget. It scrolls to keep the caret visible, draws a
 //!   line-number gutter, a selection, a blinking caret and basic SQL highlighting.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::advanced::clipboard;
 use iced::advanced::layout::{Layout, Limits, Node};
 use iced::advanced::renderer::{self, Quad};
-use iced::advanced::text::{self, Paragraph as _, Text};
+use iced::advanced::text::{self, Highlighter as _, Paragraph as _, Text};
 use iced::advanced::widget::{self, Id, Operation, Tree, Widget, operation};
 use iced::advanced::{Shell, mouse, overlay};
+use iced::highlighter;
 use iced::{
     Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme, Vector, alignment,
     keyboard, window,
@@ -791,183 +793,10 @@ impl Content {
 }
 
 // ---------------------------------------------------------------------------
-// Syntax highlighting
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tok {
-    Plain,
-    Keyword,
-    Str,
-    Number,
-    Comment,
-}
-
-fn is_keyword(word: &str) -> bool {
-    let bytes = word.as_bytes();
-    if bytes.len() > 16 || !word.is_ascii() {
-        return false;
-    }
-    let mut buf = [0u8; 16];
-    for (dst, &src) in buf.iter_mut().zip(bytes) {
-        *dst = src.to_ascii_lowercase();
-    }
-    let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) else {
-        return false;
-    };
-    matches!(
-        lower,
-        "select" | "from" | "where" | "and" | "or" | "not" | "insert" | "into" | "values"
-            | "update" | "set" | "delete" | "create" | "table" | "drop" | "alter" | "add"
-            | "column" | "index" | "view" | "as" | "join" | "left" | "right" | "inner"
-            | "outer" | "full" | "cross" | "on" | "group" | "by" | "order" | "having"
-            | "limit" | "offset" | "distinct" | "union" | "all" | "intersect" | "except"
-            | "case" | "when" | "then" | "else" | "end" | "null" | "is" | "in" | "like"
-            | "ilike" | "between" | "exists" | "primary" | "key" | "foreign" | "references"
-            | "default" | "unique" | "check" | "constraint" | "with" | "returning" | "asc"
-            | "desc" | "true" | "false" | "cast" | "begin" | "commit" | "rollback"
-            | "explain" | "analyze" | "truncate" | "schema" | "database" | "if" | "using"
-            | "natural" | "over" | "partition" | "recursive" | "lateral" | "any" | "some"
-    )
-}
-
-/// Advances `in_block` (`/* ... */`) across `line` without allocating.
-fn scan_block_comment(line: &str, in_block: &mut bool) {
-    let b = line.as_bytes();
-    let n = b.len();
-    let mut i = 0;
-    while i < n {
-        if *in_block {
-            if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
-                *in_block = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        match b[i] {
-            b'-' if i + 1 < n && b[i + 1] == b'-' => break,
-            b'/' if i + 1 < n && b[i + 1] == b'*' => {
-                *in_block = true;
-                i += 2;
-            }
-            b'\'' => {
-                i += 1;
-                while i < n {
-                    if b[i] == b'\'' {
-                        if i + 1 < n && b[i + 1] == b'\'' {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-}
-
-/// Tokenizes one line. `in_block` carries `/* ... */` state across lines.
-/// Returned ranges are UTF-8 byte offsets into `line`.
-fn tokenize(line: &str, in_block: &mut bool) -> Vec<(usize, usize, Tok)> {
-    let b = line.as_bytes();
-    let n = b.len();
-    let mut out: Vec<(usize, usize, Tok)> = Vec::new();
-    fn push_tok(out: &mut Vec<(usize, usize, Tok)>, s: usize, e: usize, t: Tok) {
-        if let Some(last) = out.last_mut()
-            && last.2 == t
-            && last.1 == s
-            && t == Tok::Plain
-        {
-            last.1 = e;
-        } else {
-            out.push((s, e, t));
-        }
-    }
-
-    let mut i = 0;
-    while i < n {
-        if *in_block {
-            let mut j = i;
-            let mut closed = false;
-            while j < n {
-                if b[j] == b'*' && j + 1 < n && b[j + 1] == b'/' {
-                    j += 2;
-                    closed = true;
-                    break;
-                }
-                j += 1;
-            }
-            push_tok(&mut out, i, j, Tok::Comment);
-            if closed {
-                *in_block = false;
-            }
-            i = j;
-            continue;
-        }
-        let byte = b[i];
-        if byte == b'-' && i + 1 < n && b[i + 1] == b'-' {
-            push_tok(&mut out, i, n, Tok::Comment);
-            break;
-        } else if byte == b'/' && i + 1 < n && b[i + 1] == b'*' {
-            *in_block = true;
-            push_tok(&mut out, i, i + 2, Tok::Comment);
-            i += 2;
-        } else if byte == b'\'' {
-            let mut j = i + 1;
-            while j < n {
-                if b[j] == b'\'' {
-                    if j + 1 < n && b[j + 1] == b'\'' {
-                        j += 2;
-                        continue;
-                    }
-                    j += 1;
-                    break;
-                }
-                j += 1;
-            }
-            push_tok(&mut out, i, j, Tok::Str);
-            i = j;
-        } else if byte.is_ascii_digit() {
-            let mut j = i;
-            while j < n && (b[j].is_ascii_digit() || b[j] == b'.') {
-                j += 1;
-            }
-            push_tok(&mut out, i, j, Tok::Number);
-            i = j;
-        } else if byte.is_ascii_alphabetic() || byte == b'_' {
-            let mut j = i + 1;
-            while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-                j += 1;
-            }
-            let word = &line[i..j];
-            push_tok(
-                &mut out,
-                i,
-                j,
-                if is_keyword(word) { Tok::Keyword } else { Tok::Plain },
-            );
-            i = j;
-        } else {
-            let step = if byte < 0x80 {
-                1
-            } else {
-                line[i..].chars().next().map_or(1, char::len_utf8)
-            };
-            push_tok(&mut out, i, i + step, Tok::Plain);
-            i += step;
-        }
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
 // Widget
 // ---------------------------------------------------------------------------
+
+type HighlightSpans = Vec<(Range<usize>, text::highlighter::Format<Font>)>;
 
 pub struct SqlEditor<'a, Message> {
     content: &'a Content,
@@ -978,6 +807,7 @@ pub struct SqlEditor<'a, Message> {
     line_height: f32,
     width: Length,
     height: Length,
+    highlight_theme: highlighter::Theme,
 }
 
 impl<'a, Message> SqlEditor<'a, Message> {
@@ -991,6 +821,7 @@ impl<'a, Message> SqlEditor<'a, Message> {
             line_height: 20.0,
             width: Length::Fill,
             height: Length::Fill,
+            highlight_theme: highlighter::Theme::Base16Eighties,
         }
     }
 
@@ -1018,6 +849,11 @@ impl<'a, Message> SqlEditor<'a, Message> {
 
     pub fn height(mut self, height: impl Into<Length>) -> Self {
         self.height = height.into();
+        self
+    }
+
+    pub fn highlight_theme(mut self, theme: highlighter::Theme) -> Self {
+        self.highlight_theme = theme;
         self
     }
 
@@ -1049,7 +885,12 @@ impl<'a, Message> SqlEditor<'a, Message> {
         (first, last)
     }
 
-    fn shape_line<R>(&self, line: &str, in_block: bool, hint: Option<f32>) -> R::Paragraph
+    fn shape_line<R>(
+        &self,
+        line: &str,
+        highlights: &[(Range<usize>, text::highlighter::Format<Font>)],
+        hint: Option<f32>,
+    ) -> R::Paragraph
     where
         R: text::Renderer<Font = Font>,
     {
@@ -1069,9 +910,10 @@ impl<'a, Message> SqlEditor<'a, Message> {
             });
         }
 
-        let mut block = in_block;
-        let tokens = tokenize(line, &mut block);
-        if tokens.len() == 1 && tokens[0].2 == Tok::Plain && line.is_ascii() {
+        let has_formatting = highlights
+            .iter()
+            .any(|(_, fmt)| fmt.color.is_some() || fmt.font.is_some());
+        if (!has_formatting || highlights.is_empty()) && line.is_ascii() {
             return R::Paragraph::with_text(Text {
                 content: line,
                 bounds: Size::new(f32::INFINITY, self.line_height),
@@ -1087,16 +929,40 @@ impl<'a, Message> SqlEditor<'a, Message> {
             });
         }
 
-        let spans: Vec<text::Span<'_, (), Font>> = tokens
-            .into_iter()
-            .map(|(s, e, tok)| {
-                let mut span = text::Span::new(&line[s..e]);
-                if tok != Tok::Plain {
-                    span = span.color(token_color(tok, Color::WHITE));
+        let spans: Vec<text::Span<'_, (), Font>> = highlights
+            .iter()
+            .filter_map(|(range, format)| {
+                let slice = line.get(range.start..range.end)?;
+                let mut span = text::Span::new(slice);
+                if let Some(color) = format.color {
+                    span = span.color(color);
                 }
-                span
+                if let Some(font) = format.font {
+                    span = span.font(Font {
+                        weight: font.weight,
+                        style: font.style,
+                        ..self.font
+                    });
+                }
+                Some(span)
             })
             .collect();
+
+        if spans.is_empty() {
+            return R::Paragraph::with_text(Text {
+                content: line,
+                bounds: Size::new(f32::INFINITY, self.line_height),
+                size: Pixels(self.size),
+                line_height: text::LineHeight::Absolute(Pixels(self.line_height)),
+                font: self.font,
+                align_x: text::Alignment::Left,
+                align_y: alignment::Vertical::Top,
+                shaping: text::Shaping::Advanced,
+                wrapping: text::Wrapping::None,
+                ellipsis: text::Ellipsis::None,
+                hint_factor: hint,
+            });
+        }
 
         R::Paragraph::with_spans(Text {
             content: &spans,
@@ -1143,32 +1009,99 @@ impl<'a, Message> SqlEditor<'a, Message> {
         state.paragraphs.clear();
         state.gutter_cache = None;
         state.max_line_width = 0.0;
-        state.block_states_rev = None;
         state.shaped_size = self.size;
         state.shaped_font = self.font;
         state.shaped_hint = hint;
     }
 
-    fn sync_block_states<P>(&self, state: &mut State<P>) {
-        let rev = self.content.revision();
-        let line_count = self.content.line_count();
-        if state.block_states_rev == Some(rev) && state.block_states.len() == line_count {
+    fn sync_highlighter<P>(&self, state: &mut State<P>) {
+        if state.highlighter.is_some() && state.highlight_theme == Some(self.highlight_theme) {
             return;
         }
-
-        state.block_states.clear();
-        state.block_states.reserve(line_count);
-        let mut in_block = false;
-        let mut max_chars = 0usize;
-        for i in 0..line_count {
-            state.block_states.push(in_block);
-            let line = self.content.line(i).unwrap_or("");
-            max_chars = max_chars.max(line.len());
-            scan_block_comment(line, &mut in_block);
+        let settings = highlighter::Settings {
+            theme: self.highlight_theme,
+            token: String::from("sql"),
+        };
+        if let Some(hl) = &mut state.highlighter {
+            hl.update(&settings);
+        } else {
+            state.highlighter = Some(highlighter::Highlighter::new(&settings));
         }
-        state.paragraphs.resize_with(line_count, || None);
-        state.max_line_width = max_chars as f32 * state.char_width;
-        state.block_states_rev = Some(rev);
+        state.highlight_theme = Some(self.highlight_theme);
+        state.highlights.clear();
+        state.paragraphs.clear();
+    }
+
+    fn sync_content<P>(&self, state: &mut State<P>) {
+        let rev = self.content.revision();
+        let line_count = self.content.line_count();
+
+        if state.content_rev != Some(rev) {
+            let common = state.line_revs.len().min(line_count);
+            let mut first_changed = common;
+            for i in 0..common {
+                if state.line_revs[i] != self.content.line_revision(i) {
+                    first_changed = i;
+                    break;
+                }
+            }
+
+            state.line_revs.clear();
+            state.line_revs.reserve(line_count);
+            let mut max_chars = 0usize;
+            for i in 0..line_count {
+                state.line_revs.push(self.content.line_revision(i));
+                max_chars = max_chars.max(self.content.line(i).map_or(0, str::len));
+            }
+            state.max_line_width = max_chars as f32 * state.char_width;
+
+            state.highlights.resize_with(line_count, || None);
+            state.paragraphs.resize_with(line_count, || None);
+
+            if first_changed < line_count {
+                if let Some(hl) = &mut state.highlighter
+                    && first_changed < hl.current_line()
+                {
+                    hl.change_line(first_changed);
+                }
+                for slot in &mut state.highlights[first_changed..line_count] {
+                    *slot = None;
+                }
+                for slot in &mut state.paragraphs[first_changed..line_count] {
+                    *slot = None;
+                }
+            } else if let Some(hl) = &mut state.highlighter
+                && hl.current_line() > line_count
+            {
+                hl.change_line(line_count);
+            }
+
+            state.content_rev = Some(rev);
+        }
+
+        if state.highlights.len() != line_count {
+            state.highlights.resize_with(line_count, || None);
+        }
+        if state.paragraphs.len() != line_count {
+            state.paragraphs.resize_with(line_count, || None);
+        }
+    }
+
+    fn highlight_until<P>(&self, state: &mut State<P>, target_line: usize) {
+        let Some(hl) = &mut state.highlighter else {
+            return;
+        };
+        let line_count = self.content.line_count();
+        let end = target_line.min(line_count.saturating_sub(1));
+        while hl.current_line() <= end {
+            let idx = hl.current_line();
+            let line = self.content.line(idx).unwrap_or("");
+            let spans: HighlightSpans = hl
+                .highlight_line(line)
+                .map(|(range, highlight)| (range, highlight.to_format()))
+                .collect();
+            state.highlights[idx] = Some(spans);
+        }
     }
 
     fn ensure_line_shaped<R>(
@@ -1179,25 +1112,18 @@ impl<'a, Message> SqlEditor<'a, Message> {
     ) where
         R: text::Renderer<Font = Font>,
     {
-        if index >= state.paragraphs.len() {
-            return;
-        }
-        let line_rev = self.content.line_revision(index);
-        let in_block = state.block_states.get(index).copied().unwrap_or(false);
-        if let Some(cached) = &state.paragraphs[index]
-            && cached.rev == line_rev
-            && cached.in_block == in_block
-        {
+        if index >= state.paragraphs.len() || state.paragraphs[index].is_some() {
             return;
         }
         let line = self.content.line(index).unwrap_or("");
-        let paragraph = self.shape_line::<R>(line, in_block, hint);
+        let spans = state
+            .highlights
+            .get(index)
+            .and_then(Option::as_deref)
+            .unwrap_or(&[]);
+        let paragraph = self.shape_line::<R>(line, spans, hint);
         state.max_line_width = state.max_line_width.max(paragraph.min_width());
-        state.paragraphs[index] = Some(CachedLine {
-            paragraph,
-            rev: line_rev,
-            in_block,
-        });
+        state.paragraphs[index] = Some(paragraph);
     }
 
     fn sync_visible<R>(&self, state: &mut State<R::Paragraph>, bounds_h: f32, hint: Option<f32>)
@@ -1205,16 +1131,20 @@ impl<'a, Message> SqlEditor<'a, Message> {
         R: text::Renderer<Font = Font>,
     {
         self.sync_metrics::<R>(state, hint);
-        self.sync_block_states(state);
+        self.sync_highlighter(state);
+        self.sync_content(state);
 
         let line_count = self.content.line_count();
         let (first, last) = self.visible_range(state.scroll.y, bounds_h);
         let buf_start = first.saturating_sub(4);
         let buf_end = (last + 4).min(line_count);
+        let cursor_line = self.content.cursor().line;
+        let target_line = buf_end.saturating_sub(1).max(cursor_line);
+        self.highlight_until(state, target_line);
+
         for index in buf_start..buf_end {
             self.ensure_line_shaped::<R>(state, index, hint);
         }
-        let cursor_line = self.content.cursor().line;
         self.ensure_line_shaped::<R>(state, cursor_line, hint);
 
         let gutter_w = self.gutter_width(state.char_width);
@@ -1279,12 +1209,11 @@ impl<'a, Message> SqlEditor<'a, Message> {
         let clamped_col = col.min(len);
         let x = if clamped_col == 0 {
             0.0
-        } else if let Some(Some(cached)) = state.paragraphs.get(line_idx) {
+        } else if let Some(Some(paragraph)) = state.paragraphs.get(line_idx) {
             if clamped_col == len {
-                cached.paragraph.min_width()
+                paragraph.min_width()
             } else {
-                cached
-                    .paragraph
+                paragraph
                     .grapheme_position(0, clamped_col)
                     .map_or(clamped_col as f32 * state.char_width, |p| p.x)
             }
@@ -1341,8 +1270,8 @@ impl<'a, Message> SqlEditor<'a, Message> {
             .clamp(0.0, (self.content.line_count() - 1) as f32) as usize;
         let line = self.content.line(line_idx).unwrap_or("");
         let x = (point.x - origin.x + state.scroll.x).max(0.0);
-        let col = if let Some(Some(cached)) = state.paragraphs.get(line_idx) {
-            if let Some(hit) = cached.paragraph.hit_test(Point::new(x, self.line_height * 0.5)) {
+        let col = if let Some(Some(paragraph)) = state.paragraphs.get(line_idx) {
+            if let Some(hit) = paragraph.hit_test(Point::new(x, self.line_height * 0.5)) {
                 let byte_offset = hit.cursor().min(line.len());
                 line[..byte_offset].chars().count()
             } else if x <= 0.0 {
@@ -1360,12 +1289,6 @@ impl<'a, Message> SqlEditor<'a, Message> {
     }
 }
 
-struct CachedLine<P> {
-    paragraph: P,
-    rev: u64,
-    in_block: bool,
-}
-
 struct GutterCache<P> {
     key: (usize, usize, usize, u32),
     muted: P,
@@ -1375,9 +1298,12 @@ struct GutterCache<P> {
 struct State<P> {
     scroll: Point,
     char_width: f32,
-    paragraphs: Vec<Option<CachedLine<P>>>,
-    block_states: Vec<bool>,
-    block_states_rev: Option<u64>,
+    paragraphs: Vec<Option<P>>,
+    highlighter: Option<highlighter::Highlighter>,
+    highlight_theme: Option<highlighter::Theme>,
+    highlights: Vec<Option<HighlightSpans>>,
+    line_revs: Vec<u64>,
+    content_rev: Option<u64>,
     max_line_width: f32,
     gutter_cache: Option<GutterCache<P>>,
     shaped_size: f32,
@@ -1401,8 +1327,11 @@ impl<P> Default for State<P> {
             scroll: Point::ORIGIN,
             char_width: 8.0,
             paragraphs: Vec::new(),
-            block_states: Vec::new(),
-            block_states_rev: None,
+            highlighter: None,
+            highlight_theme: None,
+            highlights: Vec::new(),
+            line_revs: Vec::new(),
+            content_rev: None,
             max_line_width: 0.0,
             gutter_cache: None,
             shaped_size: 0.0,
@@ -1441,16 +1370,6 @@ impl<P> operation::Focusable for State<P> {
 
     fn unfocus(&mut self) {
         self.focused = false;
-    }
-}
-
-fn token_color(tok: Tok, base: Color) -> Color {
-    match tok {
-        Tok::Plain => base,
-        Tok::Keyword => Color::from_rgb(0.78, 0.57, 0.92),
-        Tok::Str => Color::from_rgb(0.60, 0.80, 0.50),
-        Tok::Number => Color::from_rgb(0.95, 0.65, 0.40),
-        Tok::Comment => Color::from_rgb(0.45, 0.50, 0.55),
     }
 }
 
@@ -1846,15 +1765,10 @@ where
                 }
 
                 // Text paragraph for the line.
-                if let Some(Some(cached)) = state.paragraphs.get(index)
+                if let Some(Some(paragraph)) = state.paragraphs.get(index)
                     && !line.is_empty()
                 {
-                    renderer.fill_paragraph(
-                        &cached.paragraph,
-                        Point::new(x0, y),
-                        base_text,
-                        text_area,
-                    );
+                    renderer.fill_paragraph(paragraph, Point::new(x0, y), base_text, text_area);
                 }
 
                 // Caret.

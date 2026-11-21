@@ -9,6 +9,7 @@ pub const INPUT_ID: &str = "command_list_input";
 pub enum CommandAction {
     ExploreSchema,
     OpenConnectionQueryEditor,
+    EditConnections,
     Settings,
     Quit,
     ToggleAssistant,
@@ -34,6 +35,10 @@ const COMMANDS: &[CommandItem] = &[
     CommandItem {
         label: "Open Connection Query Editor",
         action: CommandAction::OpenConnectionQueryEditor,
+    },
+    CommandItem {
+        label: "Edit Connections",
+        action: CommandAction::EditConnections,
     },
     CommandItem {
         label: "Settings",

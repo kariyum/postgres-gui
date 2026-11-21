@@ -240,6 +240,13 @@ impl Editor {
         }
     }
 
+    /// Updates the connection config on every open editor tab matching `config.id`.
+    pub fn update_connection(&mut self, config: &crate::components::connection_config::ConnectionConfig) {
+        for window in &mut self.windows {
+            window.update_connection(config);
+        }
+    }
+
     /// Replaces the query text of the focused editor. Returns `None` if no editor is open.
     pub fn write_query(&mut self, query: &str) -> Option<Task<Message>> {
         let id = self.focused_window()?.id();
