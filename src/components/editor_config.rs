@@ -1,6 +1,7 @@
-use std::{rc::Rc, sync::Arc};
+use std::{sync::Arc, time::Duration};
 
 use crate::core::agent_tools::{DatabaseKeeperMessage, ToolError};
+use crate::core::table_export::{self, CopyFormat, ExportContext};
 use crate::db;
 use crate::types::{QueryResult, Schema};
 use crate::{components::connection_config::ConnectionConfig, widgets};
@@ -9,15 +10,15 @@ use anyhow::Context;
 use iced::futures::SinkExt;
 use iced::futures::channel::mpsc::Sender;
 use iced::widget::{operation, space};
-use iced::{Alignment, padding};
+use iced::{Alignment, border};
 use iced::{
     Background, Color, Element, Length, Task, Theme,
-    alignment::{self, Horizontal::Left},
-    theme,
+    alignment,
     widget::{
-        Column, button, column, container, pane_grid, row, rule, svg, text, text_editor, text_input,
+        button, column, container, pane_grid, row, rule, svg, text, text_input,
     },
 };
+use iced_aw::drop_down;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -42,8 +43,12 @@ pub struct EditorConfig {
     editor_pane: pane_grid::Pane,
     table_pane: Option<pane_grid::Pane>,
     result: Option<Arc<QueryResult>>,
+    last_query: Option<String>,
     error: Option<String>,
     running: bool,
+    copy_menu_open: bool,
+    copy_feedback: Option<(u64, CopyFormat)>,
+    copy_generation: u64,
     database_keeper: Sender<DatabaseKeeperMessage>,
 }
 
@@ -71,6 +76,15 @@ pub enum Message {
         pool: Result<sqlx::Pool<sqlx::Postgres>, crate::core::agent_tools::ToolError>,
         query: String,
     },
+    ToggleCopyMenu,
+    CloseCopyMenu,
+    CopyTable(CopyFormat),
+    CopyCompleted {
+        generation: u64,
+        format: CopyFormat,
+        result: Result<(), String>,
+    },
+    ClearCopyFeedback(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -95,8 +109,12 @@ impl EditorConfig {
             database_keeper: tx,
             table_pane: None,
             result: None,
+            last_query: None,
             error: None,
             running: false,
+            copy_menu_open: false,
+            copy_feedback: None,
+            copy_generation: 0,
         }
     }
 
@@ -147,6 +165,79 @@ impl EditorConfig {
                     Task::none()
                 }
             },
+            Message::ToggleCopyMenu => {
+                self.copy_menu_open = !self.copy_menu_open;
+                Task::none()
+            }
+            Message::CloseCopyMenu => {
+                self.copy_menu_open = false;
+                Task::none()
+            }
+            Message::CopyTable(format) => {
+                self.copy_menu_open = false;
+                let Some(result) = self.result.clone() else {
+                    return Task::none();
+                };
+                if result.columns.is_empty() {
+                    return Task::none();
+                }
+
+                self.copy_generation = self.copy_generation.wrapping_add(1);
+                let generation = self.copy_generation;
+                let database = self.database.clone();
+                let query = self.last_query.clone();
+
+                Task::future(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let ctx = ExportContext {
+                            database: &database,
+                            query: query.as_deref(),
+                        };
+                        table_export::format_table(&result, format, &ctx)
+                    })
+                    .await
+                    .map_err(|err| err.to_string())
+                })
+                .then(move |formatted| match formatted {
+                    Ok(text) => iced::clipboard::write(text).map(move |res| {
+                        Message::CopyCompleted {
+                            generation,
+                            format,
+                            result: res.map_err(|err| format!("{err:?}")),
+                        }
+                    }),
+                    Err(err) => Task::done(Message::CopyCompleted {
+                        generation,
+                        format,
+                        result: Err(err),
+                    }),
+                })
+            }
+            Message::CopyCompleted {
+                generation,
+                format,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.copy_feedback = Some((generation, format));
+                    Task::perform(
+                        async move {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        },
+                        move |()| Message::ClearCopyFeedback(generation),
+                    )
+                }
+                Err(err) => {
+                    tracing::error!("Failed to copy table to clipboard: {err}");
+                    Task::none()
+                }
+            },
+            Message::ClearCopyFeedback(generation) => {
+                if matches!(self.copy_feedback, Some((g, _)) if g == generation) {
+                    self.copy_feedback = None;
+                }
+                Task::none()
+            }
         }
     }
 
@@ -166,11 +257,14 @@ impl EditorConfig {
                 self.running = true;
                 self.result = None;
                 self.error = None;
+                self.copy_menu_open = false;
+                self.copy_feedback = None;
 
                 let (tx, rx) = oneshot::channel();
                 let mut database_keeper_tx = self.database_keeper.clone();
                 let database = self.config.name.clone();
                 let query = self.editor.text();
+                self.last_query = Some(query.clone());
                 Task::perform(
                     async move {
                         if let Err(err) = database_keeper_tx
@@ -511,7 +605,14 @@ impl EditorConfig {
                     .padding(16)
                     .into()
             } else {
-                widgets::table::Table::new(&result.columns, &result.rows).into()
+                column![
+                    self.view_table_toolbar(result),
+                    rule::horizontal(1),
+                    widgets::table::Table::new(&result.columns, &result.rows),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
             }
         } else if let Some(ref error) = self.error {
             container(text(error).size(13).color(crate::theme::DANGER))
@@ -536,6 +637,81 @@ impl EditorConfig {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+
+    fn view_table_toolbar<'a>(&'a self, result: &'a QueryResult) -> Element<'a, Message> {
+        let copy_label = if self.copy_feedback.is_some() {
+            text("Copied!").size(12).color(crate::theme::SUCCESS)
+        } else {
+            text("Copy").size(12)
+        };
+
+        let copy_btn = button(
+            row![
+                svg(svg::Handle::from_memory(include_bytes!(
+                    "../resources/copy.svg"
+                )))
+                .height(12)
+                .width(12),
+                copy_label,
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::ToggleCopyMenu)
+        .padding([4, 8])
+        .style(button::subtle);
+
+        let copy_dropdown =
+            iced_aw::DropDown::new(copy_btn, self.view_copy_menu(), self.copy_menu_open)
+                .on_dismiss(Message::CloseCopyMenu)
+                .width(Length::Shrink)
+                .offset(drop_down::Offset::new(0.0, 4.0))
+                .alignment(drop_down::Alignment::BottomEnd);
+
+        container(
+            row![
+                text(&result.message).size(12).style(text::secondary),
+                space::horizontal(),
+                copy_dropdown,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 8])
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn view_copy_menu(&self) -> Element<'_, Message> {
+        let menu_item = |label: &'static str, format: CopyFormat| {
+            button(text(label).size(12))
+                .on_press(Message::CopyTable(format))
+                .padding([6, 12])
+                .width(Length::Fill)
+                .style(|theme, status| button::Style {
+                    border: border::rounded(0.0),
+                    ..button::subtle(theme, status)
+                })
+        };
+
+        container(
+            column![
+                menu_item("Copy as Markdown", CopyFormat::Markdown),
+                menu_item("Copy as Plain Text", CopyFormat::PlainText),
+                menu_item("Copy for AI / LLM", CopyFormat::Llm),
+            ]
+            .spacing(0),
+        )
+        .width(165)
+        .style(|theme: &Theme| container::Style {
+            background: Some(Background::Color(
+                theme.palette().background.strong.color,
+            )),
+            border: iced::Border::default().rounded(4),
+            ..Default::default()
+        })
+        .into()
     }
 
     pub fn focus(&self) -> Task<Message> {

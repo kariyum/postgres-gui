@@ -7,3 +7,4 @@ pub mod database_keeper;
 pub mod provider;
 pub mod sql_completion;
 pub mod sql_format;
+pub mod table_export;
