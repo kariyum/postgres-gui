@@ -337,6 +337,28 @@ impl App {
                         Task::none()
                     }
                 }
+                connection_config::Message::Reconnect(cfg) => {
+                    if let Some(mut tx) = self.database_keeper_actor_tx.clone() {
+                        let name = cfg.name.clone();
+                        Task::perform(
+                            async move {
+                                tx.send(DatabaseKeeperMessage::ConnectionAction(
+                                    database_keeper::ConnectionAction::Reconnect { name },
+                                ))
+                                .await
+                                .context("send reconnect to database keeper")
+                            },
+                            |res| {
+                                if let Err(err) = res {
+                                    tracing::error!("{err}");
+                                }
+                                Message::Noop
+                            },
+                        )
+                    } else {
+                        Task::none()
+                    }
+                }
                 connection_config::Message::Edit(cfg) => {
                     Task::done(Message::DialogMessage(DialogMessage::OpenEdit(cfg)))
                 }

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use sqlx::postgres::{PgHasArrayType, PgPoolOptions, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgHasArrayType, PgPoolOptions, PgRow};
 use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use sqlx::types::{Decimal, JsonValue, Uuid};
 use sqlx::{Column, Decode, PgPool, Postgres, Row, Type, TypeInfo, ValueRef};
@@ -11,10 +11,23 @@ use crate::types::{
 };
 
 /// Connect to a PostgreSQL database and return a pool.
-pub async fn connect(connection_string: &str) -> Result<PgPool, String> {
+pub async fn connect(
+    host: &str,
+    port: u16,
+    user: &str,
+    password: &str,
+    database: &str,
+) -> Result<PgPool, String> {
+    let options = PgConnectOptions::new()
+        .host(host)
+        .port(port)
+        .username(user)
+        .password(password)
+        .database(database);
+
     PgPoolOptions::new()
         .max_connections(5)
-        .connect(connection_string)
+        .connect_with(options)
         .await
         .map_err(|e| e.to_string())
 }

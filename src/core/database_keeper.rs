@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, StreamExt};
 use sqlx::{PgPool, Postgres};
+use tokio::process::Command;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -65,6 +67,7 @@ pub enum DatabaseKeeperMessage {
 pub enum ConnectionAction {
     Delete { config: ConnectionConfig },
     Add { config: ConnectionConfig },
+    Reconnect { name: String },
 }
 
 pub struct DatabaseKeeper {
@@ -196,9 +199,17 @@ impl DatabaseKeeper {
             })?
             .clone();
 
-        let pool = db::connect(&config.connection_string())
-            .await
-            .map_err(|e| Error(format!("Failed to connect: {e}")))?;
+        let password = resolve_password(&config).await?;
+
+        let pool = db::connect(
+            &config.host,
+            config.port,
+            &config.user,
+            &password,
+            &config.database,
+        )
+        .await
+        .map_err(|e| Error(format!("Failed to connect: {e}")))?;
 
         self.pools.insert(config.name.clone(), pool.clone());
 
@@ -261,6 +272,13 @@ impl DatabaseKeeper {
                     self.configs.push(config);
                 }
             }
+            ConnectionAction::Reconnect { name } => {
+                if let Some(pool) = self.pools.remove(&name) {
+                    tokio::spawn(async move {
+                        pool.close().await;
+                    });
+                }
+            }
         }
     }
 
@@ -283,6 +301,71 @@ impl DatabaseKeeper {
 
         Err(ToolError("Schema is still loading".into()))
     }
+}
+
+const PASSWORD_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn resolve_password(config: &ConnectionConfig) -> Result<String, Error> {
+    let Some(command) = config
+        .password_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    else {
+        return Ok(config.password.clone());
+    };
+
+    info!(
+        "Running password command for connection '{}'",
+        config.name
+    );
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]).creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+
+    cmd.kill_on_drop(true);
+
+    let output = tokio::time::timeout(PASSWORD_COMMAND_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            Error(format!(
+                "Password command timed out after {}s",
+                PASSWORD_COMMAND_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|e| Error(format!("Failed to execute password command: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(Error(format!("Password command failed: {detail}")));
+    }
+
+    let token = String::from_utf8(output.stdout)
+        .map_err(|e| Error(format!("Password command output is not valid UTF-8: {e}")))?;
+    let token = token.trim_end_matches(&['\r', '\n'][..]).to_string();
+
+    if token.is_empty() {
+        return Err(Error("Password command returned empty output".to_string()));
+    }
+
+    Ok(token)
 }
 
 pub async fn get_pool(

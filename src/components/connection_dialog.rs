@@ -1,4 +1,4 @@
-use iced::widget::{Row, button, column, container, row, text};
+use iced::widget::{Row, button, column, container, row, space, text};
 use iced::{Color, Element, Length, Task, Theme};
 
 use crate::components::connection_config::ConnectionConfig;
@@ -14,6 +14,12 @@ pub struct ConnectionDialog {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordMode {
+    Static,
+    Command,
+}
+
 #[derive(Debug, Clone)]
 pub enum DialogMessage {
     DialogNameField(InputFieldMessage),
@@ -21,7 +27,9 @@ pub enum DialogMessage {
     DialogHostField(InputFieldMessage),
     DialogPortField(InputFieldMessage),
     DialogUserField(InputFieldMessage),
+    DialogPasswordMode(PasswordMode),
     DialogPasswordField(InputFieldMessage),
+    DialogPasswordCommandField(InputFieldMessage),
     DialogDatabaseField(InputFieldMessage),
     DialogSave,
     DialogSaved(ConnectionConfig),
@@ -37,12 +45,19 @@ pub struct Form {
     host: InputField,
     port: InputField,
     user: InputField,
+    password_mode: PasswordMode,
     password: InputField,
+    password_command: InputField,
     database: InputField,
 }
 
 impl Form {
     fn new(cfg: ConnectionConfig) -> Self {
+        let has_command = cfg
+            .password_command
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty());
+
         Self {
             name: InputField::default()
                 .placeholder(String::from("Connection Name"))
@@ -71,10 +86,22 @@ impl Form {
                 .label(String::from("User"))
                 .value(cfg.user.clone()),
 
+            password_mode: if has_command {
+                PasswordMode::Command
+            } else {
+                PasswordMode::Static
+            },
+
             password: InputField::default()
                 .label(String::from("Password"))
                 .value(cfg.password.clone())
                 .secure(true),
+
+            password_command: InputField::default()
+                .placeholder(String::from("e.g. aws rds generate-db-auth-token ..."))
+                .label(String::from("Password Command"))
+                .value(cfg.password_command.unwrap_or_default())
+                .secure(false),
 
             database: InputField::default()
                 .placeholder(String::from("postgres_db"))
@@ -148,13 +175,25 @@ impl ConnectionDialog {
             }
         };
 
+        let (password, password_command) = match self.form.password_mode {
+            PasswordMode::Static => (self.form.password.value.clone(), None),
+            PasswordMode::Command => {
+                let cmd = self.form.password_command.value.trim();
+                if cmd.is_empty() {
+                    return Err("Password command cannot be empty.".to_string());
+                }
+                (String::new(), Some(cmd.to_string()))
+            }
+        };
+
         let mut cfg = ConnectionConfig::new(
             self.form.name.value.trim().to_string(),
             group,
             self.form.host.value.trim().to_string(),
             port,
             self.form.user.value.trim().to_string(),
-            self.form.password.value.clone(),
+            password,
+            password_command,
             self.form.database.value.trim().to_string(),
         );
 
@@ -176,6 +215,39 @@ impl ConnectionDialog {
             "New Connection"
         };
 
+        let password_mode_toggle = row![
+            button(text("Password").size(12))
+                .on_press(DialogMessage::DialogPasswordMode(PasswordMode::Static))
+                .padding([4, 10])
+                .style(if self.form.password_mode == PasswordMode::Static {
+                    iced::widget::button::primary
+                } else {
+                    iced::widget::button::secondary
+                }),
+            button(text("Command").size(12))
+                .on_press(DialogMessage::DialogPasswordMode(PasswordMode::Command))
+                .padding([4, 10])
+                .style(if self.form.password_mode == PasswordMode::Command {
+                    iced::widget::button::primary
+                } else {
+                    iced::widget::button::secondary
+                }),
+        ]
+        .spacing(6);
+
+        let password_input = match self.form.password_mode {
+            PasswordMode::Static => self
+                .form
+                .password
+                .view()
+                .map(DialogMessage::DialogPasswordField),
+            PasswordMode::Command => self
+                .form
+                .password_command
+                .view()
+                .map(DialogMessage::DialogPasswordCommandField),
+        };
+
         let mut form = column![
             text(title_str).size(18),
             iced::widget::rule::horizontal(1),
@@ -194,10 +266,7 @@ impl ConnectionDialog {
                 .view()
                 .map(DialogMessage::DialogDatabaseField),
             self.form.user.view().map(DialogMessage::DialogUserField),
-            self.form
-                .password
-                .view()
-                .map(DialogMessage::DialogPasswordField),
+            column![password_mode_toggle, password_input].spacing(8),
         ]
         .spacing(14)
         .padding(24)
@@ -208,13 +277,14 @@ impl ConnectionDialog {
         }
 
         let actions: Row<DialogMessage> = row![
-            button(text("Cancel").size(14))
+            space::horizontal(),
+            button(text("Cancel").size(12))
                 .on_press(DialogMessage::DialogClose)
-                .padding([8, 18])
+                .padding([4, 8])
                 .style(iced::widget::button::secondary),
-            button(text("Save").size(14))
+            button(text("Save").size(12))
                 .on_press(DialogMessage::DialogSave)
-                .padding([8, 18]),
+                .padding([4, 8]),
         ]
         .spacing(10);
 
@@ -243,7 +313,9 @@ impl ConnectionDialog {
     }
 
     pub fn update(&mut self, message: DialogMessage) -> Task<DialogMessage> {
-        tracing::info!("{:?}", message);
+        if !matches!(message, DialogMessage::DialogPasswordField(_)) {
+            tracing::info!("{:?}", message);
+        }
         match message {
             DialogMessage::DialogNameField(msg) => {
                 self.form.name.update(msg);
@@ -265,8 +337,17 @@ impl ConnectionDialog {
                 self.form.user.update(msg);
                 Task::none()
             }
+            DialogMessage::DialogPasswordMode(mode) => {
+                self.form.password_mode = mode;
+                self.error = None;
+                Task::none()
+            }
             DialogMessage::DialogPasswordField(msg) => {
                 self.form.password.update(msg);
+                Task::none()
+            }
+            DialogMessage::DialogPasswordCommandField(msg) => {
+                self.form.password_command.update(msg);
                 Task::none()
             }
             DialogMessage::DialogDatabaseField(msg) => {

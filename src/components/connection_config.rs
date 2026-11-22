@@ -13,13 +13,17 @@ pub struct ConnectionConfig {
     pub host: String,
     pub port: u16,
     pub user: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_command: Option<String>,
     pub database: String,
 }
 
 #[derive(Clone, Debug)]
 pub enum Message {
     Connect(ConnectionConfig),
+    Reconnect(ConnectionConfig),
     Edit(ConnectionConfig),
     Duplicate(ConnectionConfig),
     Delete(ConnectionConfig),
@@ -33,6 +37,7 @@ impl ConnectionConfig {
         port: u16,
         user: String,
         password: String,
+        password_command: Option<String>,
         database: String,
     ) -> Self {
         Self {
@@ -43,20 +48,15 @@ impl ConnectionConfig {
             port,
             user,
             password,
+            password_command,
             database,
         }
-    }
-
-    pub fn connection_string(&self) -> String {
-        format!(
-            "postgres://{}:{}@{}:{}/{}",
-            self.user, self.password, self.host, self.port, self.database
-        )
     }
 
     fn view_context_menu(&self) -> Element<'_, Message> {
         container(column![
             context_button("Connect", Message::Connect(self.clone())),
+            context_button("Reconnect", Message::Reconnect(self.clone())),
             context_button("Edit", Message::Edit(self.clone())),
             context_button("Duplicate", Message::Duplicate(self.clone())),
             context_button("Delete", Message::Delete(self.clone())),
@@ -128,6 +128,7 @@ impl Default for ConnectionConfig {
             port: 5432,
             user: String::from("postgres"),
             password: String::new(),
+            password_command: None,
             database: String::from("postgres"),
         }
     }

@@ -77,6 +77,7 @@ pub enum Message {
 pub enum ToolbarActions {
     RunQuery,
     FormatQuery,
+    Reconnect,
 }
 
 impl EditorConfig {
@@ -202,6 +203,24 @@ impl EditorConfig {
                 }
                 Task::none()
             }
+            ToolbarActions::Reconnect => {
+                let mut database_keeper_tx = self.database_keeper.clone();
+                let name = self.config.name.clone();
+                self.error = None;
+                Task::perform(
+                    async move {
+                        if let Err(err) = database_keeper_tx
+                            .send(DatabaseKeeperMessage::ConnectionAction(
+                                crate::core::database_keeper::ConnectionAction::Reconnect { name },
+                            ))
+                            .await
+                        {
+                            tracing::error!("Failed to send Reconnect: {err}");
+                        }
+                    },
+                    |()| Message::Noop,
+                )
+            }
         }
     }
 
@@ -303,10 +322,6 @@ impl EditorConfig {
             self.config = config.clone();
             self.schema = None;
         }
-    }
-
-    pub fn connection_string(&self) -> String {
-        self.config.connection_string()
     }
 
     fn display_name(&self) -> &str {
@@ -451,8 +466,12 @@ impl EditorConfig {
         .on_press(Message::ToolbarActions(ToolbarActions::FormatQuery))
         .style(button::subtle);
 
+        let reconnect_btn = button(text("Reconnect").size(12))
+            .on_press(Message::ToolbarActions(ToolbarActions::Reconnect))
+            .style(button::subtle);
+
         container(
-            row![run_btn, format_btn]
+            row![run_btn, format_btn, reconnect_btn]
                 .spacing(4)
                 .align_y(iced::Alignment::Center),
         )
