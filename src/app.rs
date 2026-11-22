@@ -30,6 +30,7 @@ use crate::core::agent_tools::DatabaseKeeperMessage;
 use crate::core::config_loader::{self, AppConfig};
 use crate::core::configured_provider::{BaseProvider, ConfiguredProvider};
 use crate::core::database_keeper::{self, DatabaseKeeper};
+use crate::core::mcp_server::{self, McpServerStatus};
 use crate::db;
 use crate::types::{Schema, SchemaInfo};
 use crate::widgets::palette::PaletteMessage;
@@ -64,6 +65,7 @@ pub enum Message {
     Editor(editor::Message),
     DialogMessage(DialogMessage),
     DatabaseKeeperReady(Sender<DatabaseKeeperMessage>),
+    McpStatusChanged(McpServerStatus),
     CommandPalette(command_palette::Message),
     SchemaExplorer(SchemaExplorerMessage),
     OpenSchemaExplorer,
@@ -107,6 +109,8 @@ pub struct App {
     side_pane: Option<pane_grid::Pane>,
     editor: Editor,
     database_keeper_actor_tx: Option<Sender<DatabaseKeeperMessage>>,
+    config_loaded: bool,
+    mcp_status: McpServerStatus,
     app_config: AppConfig,
     command_palette: CommandPalette,
     schema_explorer: SchemaExplorer,
@@ -131,6 +135,8 @@ impl Default for App {
             side_pane: None,
             editor: Editor::default(),
             database_keeper_actor_tx: None,
+            config_loaded: false,
+            mcp_status: McpServerStatus::Stopped,
             app_config: AppConfig::default(),
             command_palette: CommandPalette::default(),
             schema_explorer: SchemaExplorer::default(),
@@ -149,6 +155,10 @@ impl App {
                     Task::none()
                 }
             }
+            Message::McpStatusChanged(status) => {
+                self.mcp_status = status;
+                Task::none()
+            }
             Message::Editor(editor::Message::NewRequested) => Task::done(Message::CommandPalette(
                 command_palette::Message::ShowConnections {
                     connections: self.app_config.connections.clone(),
@@ -160,6 +170,7 @@ impl App {
                 .chain(Task::done(Message::DialogMessage(DialogMessage::OpenNew))),
             Message::ConfigLoaded(config) => {
                 info!("Loaded config {:?}", config);
+                self.config_loaded = true;
                 self.app_config = config.clone();
                 self.zoom_multiplier = config.zoom_multiplier;
                 self.agent_config = config.agent_config.clone();
@@ -752,7 +763,68 @@ impl App {
         })
     }
 
+    pub fn mcp_server_subscription(&self) -> Subscription<Message> {
+        if !self.config_loaded || !self.app_config.mcp_enabled {
+            return Subscription::none();
+        }
+        let Some(tx) = self.database_keeper_actor_tx.clone() else {
+            return Subscription::none();
+        };
+
+        let port = std::env::var("PGERU_MCP_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(self.app_config.mcp_port);
+
+        struct McpServerSub {
+            port: u16,
+            tx: Sender<DatabaseKeeperMessage>,
+        }
+
+        impl std::hash::Hash for McpServerSub {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                std::any::TypeId::of::<Self>().hash(state);
+                self.port.hash(state);
+            }
+        }
+
+        Subscription::run_with(McpServerSub { port, tx }, |data| {
+            let port = data.port;
+            let tx = data.tx.clone();
+            iced::stream::channel(
+                4,
+                move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+                    mcp_server::serve(tx, port, |status| {
+                        let _ = output.try_send(Message::McpStatusChanged(status));
+                    })
+                    .await;
+                    std::future::pending::<()>().await;
+                },
+            )
+        })
+    }
+
     pub fn view_footer(&self) -> Element<'_, Message> {
+        let (dot_color, mcp_label) = match &self.mcp_status {
+            McpServerStatus::Running => (crate::theme::SUCCESS, "MCP"),
+            McpServerStatus::Error(_) => (crate::theme::DANGER, "MCP"),
+            McpServerStatus::Stopped => (Color::from_rgb8(0x7c, 0x7c, 0x7c), "MCP"),
+        };
+
+        let mcp_indicator = row![
+            container(space())
+                .width(7)
+                .height(7)
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(iced::Background::Color(dot_color)),
+                    border: iced::Border::default().rounded(4),
+                    ..Default::default()
+                }),
+            text(mcp_label).size(11),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+
         let agent_btn = button(
             svg(svg::Handle::from_memory(include_bytes!(
                 "resources/sparkles.svg"
@@ -787,9 +859,18 @@ impl App {
         .on_press(Message::ToggleSchemaExplorer)
         .style(button::background);
 
-        container(row![horizontal(), schema_btn, dropdown,])
-            .height(25)
-            .into()
+        container(
+            row![mcp_indicator, horizontal(), schema_btn, dropdown]
+                .align_y(iced::Alignment::Center)
+                .padding(iced::Padding {
+                    left: 10.0,
+                    right: 4.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                }),
+        )
+        .height(25)
+        .into()
     }
 
     pub fn view(&self) -> Element<'_, Message> {

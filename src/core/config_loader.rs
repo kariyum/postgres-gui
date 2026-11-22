@@ -8,6 +8,15 @@ use serde::{Deserialize, Serialize};
 use crate::components::chat_msg::ChatMsg;
 use crate::components::connection_config::ConnectionConfig;
 use crate::core::agent_config::AgentConfig;
+use crate::core::mcp_server::DEFAULT_MCP_PORT;
+
+fn default_mcp_enabled() -> bool {
+    true
+}
+
+fn default_mcp_port() -> u16 {
+    DEFAULT_MCP_PORT
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -16,6 +25,10 @@ pub struct AppConfig {
     pub zoom_multiplier: u8,
     #[serde(default)]
     pub agent_config: AgentConfig,
+    #[serde(default = "default_mcp_enabled")]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
 }
 
 impl Default for AppConfig {
@@ -24,6 +37,8 @@ impl Default for AppConfig {
             connections: Vec::new(),
             zoom_multiplier: 0,
             agent_config: AgentConfig::default(),
+            mcp_enabled: default_mcp_enabled(),
+            mcp_port: default_mcp_port(),
         }
     }
 }

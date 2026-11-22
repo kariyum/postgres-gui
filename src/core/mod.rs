@@ -4,6 +4,7 @@ pub mod agent_tools;
 pub mod config_loader;
 pub mod configured_provider;
 pub mod database_keeper;
+pub mod mcp_server;
 pub mod provider;
 pub mod sql_completion;
 pub mod sql_format;

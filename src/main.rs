@@ -80,6 +80,7 @@ fn main() -> iced::Result {
                 app.save_subscription(),
                 app.window_event_subscription(),
                 app.database_keeper_subscription(),
+                app.mcp_server_subscription(),
             ])
         })
         .run()
