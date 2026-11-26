@@ -576,7 +576,6 @@ impl EditorConfig {
     fn view_query_editor(&self) -> Element<'_, Message> {
         container(
             widgets::sql_editor::SqlEditor::new(&self.editor, Message::EditorAction)
-                .highlight_theme(iced::highlighter::Theme::Base16Eighties)
                 .height(Length::Fill)
                 .font(iced::Font::MONOSPACE)
                 .size(14)

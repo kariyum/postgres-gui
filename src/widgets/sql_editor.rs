@@ -12,10 +12,9 @@ use std::time::{Duration, Instant};
 use iced::advanced::clipboard;
 use iced::advanced::layout::{Layout, Limits, Node};
 use iced::advanced::renderer::{self, Quad};
-use iced::advanced::text::{self, Highlighter as _, Paragraph as _, Text};
+use iced::advanced::text::{self, Paragraph as _, Text};
 use iced::advanced::widget::{self, Id, Operation, Tree, Widget, operation};
 use iced::advanced::{Shell, mouse, overlay};
-use iced::highlighter;
 use iced::{
     Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme, Vector, alignment,
     keyboard, window,
@@ -793,10 +792,395 @@ impl Content {
 }
 
 // ---------------------------------------------------------------------------
-// Widget
+// Lightweight stateful SQL lexer
 // ---------------------------------------------------------------------------
 
-type HighlightSpans = Vec<(Range<usize>, text::highlighter::Format<Font>)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    Plain,
+    Keyword,
+    Type,
+    Function,
+    String,
+    Number,
+    Comment,
+    Operator,
+    Parameter,
+}
+
+impl TokenKind {
+    fn color(self) -> Option<Color> {
+        // Base16 Eighties-inspired palette.
+        match self {
+            TokenKind::Plain => None,
+            TokenKind::Keyword => Some(Color::from_rgb8(0xcc, 0x99, 0xcc)),
+            TokenKind::Type => Some(Color::from_rgb8(0xff, 0xcc, 0x66)),
+            TokenKind::Function => Some(Color::from_rgb8(0x66, 0x99, 0xcc)),
+            TokenKind::String => Some(Color::from_rgb8(0x99, 0xcc, 0x99)),
+            TokenKind::Number | TokenKind::Parameter => Some(Color::from_rgb8(0xf9, 0x91, 0x57)),
+            TokenKind::Comment => Some(Color::from_rgb8(0x74, 0x73, 0x69)),
+            TokenKind::Operator => Some(Color::from_rgb8(0x66, 0xcc, 0xcc)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum LexState {
+    #[default]
+    Normal,
+    BlockComment(usize),
+    SingleQuote,
+    EscapeSingleQuote,
+    DoubleQuote,
+    DollarQuote(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HighlightSpan {
+    range: Range<usize>,
+    kind: TokenKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LineHighlight {
+    in_state: LexState,
+    out_state: LexState,
+    spans: Vec<HighlightSpan>,
+}
+
+/// Sorted uppercase SQL keywords for O(log N) lookup.
+const SQL_KEYWORDS: &[&str] = &[
+    "ABORT", "ACTION", "ADD", "AFTER", "ALL", "ALTER", "ANALYZE", "AND", "ANY", "AS", "ASC",
+    "AT", "ATTACH", "AUTHORIZATION", "BEFORE", "BEGIN", "BETWEEN", "BOTH", "BY", "CACHE",
+    "CASCADE", "CASE", "CAST", "CHECK", "CLUSTER", "COLLATE", "COLUMN", "COMMENT", "COMMIT",
+    "CONCURRENTLY", "CONFLICT", "CONSTRAINT", "COPY", "CREATE", "CROSS", "CUBE", "CURRENT",
+    "CURRENT_CATALOG", "CURRENT_DATE", "CURRENT_ROLE", "CURRENT_SCHEMA", "CURRENT_TIME",
+    "CURRENT_TIMESTAMP", "CURRENT_USER", "CYCLE", "DATABASE", "DEALLOCATE", "DECLARE", "DEFAULT",
+    "DEFERRABLE", "DEFERRED", "DELETE", "DESC", "DISTINCT", "DO", "DOMAIN", "DROP", "EACH",
+    "ELSE", "END", "ENUM", "ESCAPE", "EXCEPT", "EXCLUDE", "EXECUTE", "EXISTS", "EXPLAIN",
+    "EXTENSION", "FALSE", "FETCH", "FILTER", "FIRST", "FOLLOWING", "FOR", "FOREIGN", "FREEZE",
+    "FROM", "FULL", "FUNCTION", "GENERATED", "GLOBAL", "GRANT", "GROUP", "GROUPING", "HAVING",
+    "IDENTITY", "IF", "ILIKE", "IMMEDIATE", "IN", "INCREMENT", "INDEX", "INHERITS", "INITIALLY",
+    "INNER", "INSERT", "INSTEAD", "INTERSECT", "INTO", "IS", "ISNULL", "ISOLATION", "JOIN", "KEY",
+    "LANGUAGE", "LAST", "LATERAL", "LEADING", "LEFT", "LEVEL", "LIKE", "LIMIT", "LISTEN", "LOCAL",
+    "LOCK", "MATERIALIZED", "MAXVALUE", "MINVALUE", "NATURAL", "NEXT", "NO", "NOT", "NOTHING",
+    "NOTIFY", "NOTNULL", "NULL", "NULLS", "OF", "OFFSET", "ON", "ONLY", "OR", "ORDER", "ORDINALITY",
+    "OUTER", "OVER", "OVERLAPS", "OWNED", "OWNER", "PARTITION", "PLACING", "POLICY", "PRECEDING",
+    "PREPARE", "PRIMARY", "PROCEDURE", "PUBLICATION", "RANGE", "READ", "RECURSIVE", "REFERENCES",
+    "REFRESH", "REINDEX", "RELEASE", "RENAME", "REPEATABLE", "REPLACE", "REPLICA", "RESET",
+    "RESTART", "RESTRICT", "RETURNING", "RETURNS", "REVOKE", "RIGHT", "ROLE", "ROLLBACK", "ROLLUP",
+    "ROW", "ROWS", "RULE", "SAVEPOINT", "SCHEMA", "SEARCH", "SECURITY", "SELECT", "SEQUENCE",
+    "SERIALIZABLE", "SESSION", "SESSION_USER", "SET", "SETOF", "SETS", "SHARE", "SHOW", "SIMILAR",
+    "SOME", "STABLE", "START", "STATISTICS", "STRICT", "SUBSCRIPTION", "SYMMETRIC", "SYSTEM",
+    "TABLE", "TABLESPACE", "TEMP", "TEMPORARY", "THEN", "TO", "TRAILING", "TRANSACTION", "TRIGGER",
+    "TRUE", "TRUNCATE", "TYPE", "UNBOUNDED", "UNCOMMITTED", "UNION", "UNIQUE", "UNLOGGED", "UNTIL",
+    "UPDATE", "USER", "USING", "VACUUM", "VALID", "VALUES", "VARIADIC", "VERBOSE", "VIEW",
+    "VOLATILE", "WHEN", "WHERE", "WINDOW", "WITH", "WITHIN", "WITHOUT", "WORK", "WRITE", "ZONE",
+];
+
+/// Sorted uppercase PostgreSQL type names for O(log N) lookup.
+const SQL_TYPES: &[&str] = &[
+    "ARRAY", "BIGINT", "BIGSERIAL", "BIT", "BOOL", "BOOLEAN", "BOX", "BYTEA", "CHAR", "CHARACTER",
+    "CIDR", "CIRCLE", "DATE", "DECIMAL", "DOUBLE", "FLOAT", "FLOAT4", "FLOAT8", "INET", "INT",
+    "INT2", "INT4", "INT8", "INTEGER", "INTERVAL", "JSON", "JSONB", "LINE", "LSEG", "MACADDR",
+    "MACADDR8", "MONEY", "NAME", "NUMERIC", "OID", "PATH", "PG_LSN", "POINT", "POLYGON",
+    "PRECISION", "REAL", "RECORD", "REGCLASS", "REGNAMESPACE", "REGOPER", "REGOPERATOR", "REGPROC",
+    "REGPROCEDURE", "REGROLE", "REGTYPE", "SERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "SMALLINT",
+    "SMALLSERIAL", "TEXT", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "TIMETZ", "TSQUERY", "TSVECTOR",
+    "UUID", "VARBIT", "VARCHAR", "VARYING", "VOID", "XML",
+];
+
+fn lookup_upper(table: &[&str], ident: &str) -> bool {
+    if ident.len() > 32 || !ident.is_ascii() {
+        return false;
+    }
+    let mut buf = [0u8; 32];
+    for (dst, &src) in buf.iter_mut().zip(ident.as_bytes()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    let upper = std::str::from_utf8(&buf[..ident.len()]).unwrap_or("");
+    table.binary_search(&upper).is_ok()
+}
+
+fn push_span(spans: &mut Vec<HighlightSpan>, range: Range<usize>, kind: TokenKind) {
+    if range.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.kind == kind
+        && last.range.end == range.start
+    {
+        last.range.end = range.end;
+    } else {
+        spans.push(HighlightSpan { range, kind });
+    }
+}
+
+/// Checks if `bytes[pos..]` starts a PostgreSQL dollar-quote tag (`$$` or `$tag$`).
+/// Returns `Some((tag, end_pos))` where `end_pos` is just after the closing `$`.
+fn match_dollar_tag(bytes: &[u8], pos: usize) -> Option<(&str, usize)> {
+    if bytes.get(pos) != Some(&b'$') {
+        return None;
+    }
+    let mut i = pos + 1;
+    if i < bytes.len() && bytes[i] == b'$' {
+        return Some(("", i + 1));
+    }
+    if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'$' {
+            let tag = std::str::from_utf8(&bytes[pos + 1..i]).ok()?;
+            return Some((tag, i + 1));
+        }
+    }
+    None
+}
+
+fn lex_sql_line(line: &str, in_state: &LexState) -> LineHighlight {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut spans = Vec::new();
+    let mut state = in_state.clone();
+    let mut i = 0;
+
+    while i < n {
+        match &mut state {
+            LexState::BlockComment(depth) => {
+                let start = i;
+                while i < n {
+                    if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        *depth += 1;
+                        i += 2;
+                    } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        *depth -= 1;
+                        i += 2;
+                        if *depth == 0 {
+                            state = LexState::Normal;
+                            break;
+                        }
+                    } else {
+                        i += line[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                }
+                push_span(&mut spans, start..i, TokenKind::Comment);
+            }
+            LexState::SingleQuote => {
+                let start = i;
+                while i < n {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < n && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            state = LexState::Normal;
+                            break;
+                        }
+                    } else {
+                        i += line[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                }
+                push_span(&mut spans, start..i, TokenKind::String);
+            }
+            LexState::EscapeSingleQuote => {
+                let start = i;
+                while i < n {
+                    if bytes[i] == b'\\' && i + 1 < n {
+                        i += 1;
+                        i += line[i..].chars().next().map_or(1, char::len_utf8);
+                    } else if bytes[i] == b'\'' {
+                        if i + 1 < n && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            state = LexState::Normal;
+                            break;
+                        }
+                    } else {
+                        i += line[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                }
+                push_span(&mut spans, start..i, TokenKind::String);
+            }
+            LexState::DoubleQuote => {
+                let start = i;
+                while i < n {
+                    if bytes[i] == b'"' {
+                        if i + 1 < n && bytes[i + 1] == b'"' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            state = LexState::Normal;
+                            break;
+                        }
+                    } else {
+                        i += line[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                }
+                push_span(&mut spans, start..i, TokenKind::Plain);
+            }
+            LexState::DollarQuote(tag) => {
+                let start = i;
+                let mut closed = false;
+                while i < n {
+                    if bytes[i] == b'$'
+                        && let Some((found_tag, end_pos)) = match_dollar_tag(bytes, i)
+                        && found_tag == tag.as_str()
+                    {
+                        i = end_pos;
+                        closed = true;
+                        break;
+                    }
+                    i += line[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                push_span(&mut spans, start..i, TokenKind::String);
+                if closed {
+                    state = LexState::Normal;
+                }
+            }
+            LexState::Normal => {
+                let b = bytes[i];
+                if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+                    push_span(&mut spans, i..n, TokenKind::Comment);
+                    i = n;
+                } else if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                    push_span(&mut spans, i..i + 2, TokenKind::Comment);
+                    i += 2;
+                    state = LexState::BlockComment(1);
+                } else if b == b'\'' {
+                    push_span(&mut spans, i..i + 1, TokenKind::String);
+                    i += 1;
+                    state = LexState::SingleQuote;
+                } else if matches!(b, b'E' | b'e') && i + 1 < n && bytes[i + 1] == b'\'' {
+                    push_span(&mut spans, i..i + 2, TokenKind::String);
+                    i += 2;
+                    state = LexState::EscapeSingleQuote;
+                } else if matches!(b, b'B' | b'b' | b'X' | b'x')
+                    && i + 1 < n
+                    && bytes[i + 1] == b'\''
+                {
+                    push_span(&mut spans, i..i + 2, TokenKind::String);
+                    i += 2;
+                    state = LexState::SingleQuote;
+                } else if b == b'"' {
+                    push_span(&mut spans, i..i + 1, TokenKind::Plain);
+                    i += 1;
+                    state = LexState::DoubleQuote;
+                } else if b == b'$' {
+                    if let Some((tag, end_pos)) = match_dollar_tag(bytes, i) {
+                        let tag = tag.to_string();
+                        push_span(&mut spans, i..end_pos, TokenKind::String);
+                        i = end_pos;
+                        state = LexState::DollarQuote(tag);
+                    } else if i + 1 < n && bytes[i + 1].is_ascii_digit() {
+                        let start = i;
+                        i += 1;
+                        while i < n && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        push_span(&mut spans, start..i, TokenKind::Parameter);
+                    } else {
+                        push_span(&mut spans, i..i + 1, TokenKind::Plain);
+                        i += 1;
+                    }
+                } else if b.is_ascii_digit()
+                    || (b == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit())
+                {
+                    let start = i;
+                    if b == b'0' && i + 1 < n && matches!(bytes[i + 1], b'x' | b'X') {
+                        i += 2;
+                        while i < n && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                    } else {
+                        while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        if i < n && bytes[i] == b'.' && !(i + 1 < n && bytes[i + 1] == b'.') {
+                            i += 1;
+                            while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                                i += 1;
+                            }
+                        }
+                        if i < n && matches!(bytes[i], b'e' | b'E') {
+                            let exp_start = i;
+                            i += 1;
+                            if i < n && matches!(bytes[i], b'+' | b'-') {
+                                i += 1;
+                            }
+                            if i < n && bytes[i].is_ascii_digit() {
+                                while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                                    i += 1;
+                                }
+                            } else {
+                                i = exp_start;
+                            }
+                        }
+                    }
+                    push_span(&mut spans, start..i, TokenKind::Number);
+                } else if b.is_ascii_alphabetic() || b == b'_' {
+                    let start = i;
+                    i += 1;
+                    while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                        i += 1;
+                    }
+                    let word = &line[start..i];
+                    let kind = if lookup_upper(SQL_KEYWORDS, word) {
+                        TokenKind::Keyword
+                    } else if lookup_upper(SQL_TYPES, word) {
+                        TokenKind::Type
+                    } else if i < n && bytes[i] == b'(' {
+                        TokenKind::Function
+                    } else {
+                        TokenKind::Plain
+                    };
+                    push_span(&mut spans, start..i, kind);
+                } else if matches!(
+                    b,
+                    b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&'
+                        | b'^' | b'~' | b'@' | b'#' | b'?'
+                ) {
+                    let start = i;
+                    i += 1;
+                    while i < n
+                        && matches!(
+                            bytes[i],
+                            b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'|'
+                                | b'&' | b'^' | b'~' | b'@' | b'#' | b'?'
+                        )
+                    {
+                        if (bytes[i] == b'-' && i + 1 < n && bytes[i + 1] == b'-')
+                            || (bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*')
+                        {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    push_span(&mut spans, start..i, TokenKind::Operator);
+                } else if b == b':' && i + 1 < n && bytes[i + 1] == b':' {
+                    push_span(&mut spans, i..i + 2, TokenKind::Operator);
+                    i += 2;
+                } else {
+                    let step = line[i..].chars().next().map_or(1, char::len_utf8);
+                    push_span(&mut spans, i..i + step, TokenKind::Plain);
+                    i += step;
+                }
+            }
+        }
+    }
+
+    LineHighlight {
+        in_state: in_state.clone(),
+        out_state: state,
+        spans,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Widget
+// ---------------------------------------------------------------------------
 
 pub struct SqlEditor<'a, Message> {
     content: &'a Content,
@@ -807,7 +1191,6 @@ pub struct SqlEditor<'a, Message> {
     line_height: f32,
     width: Length,
     height: Length,
-    highlight_theme: highlighter::Theme,
 }
 
 impl<'a, Message> SqlEditor<'a, Message> {
@@ -821,7 +1204,6 @@ impl<'a, Message> SqlEditor<'a, Message> {
             line_height: 20.0,
             width: Length::Fill,
             height: Length::Fill,
-            highlight_theme: highlighter::Theme::Base16Eighties,
         }
     }
 
@@ -849,11 +1231,6 @@ impl<'a, Message> SqlEditor<'a, Message> {
 
     pub fn height(mut self, height: impl Into<Length>) -> Self {
         self.height = height.into();
-        self
-    }
-
-    pub fn highlight_theme(mut self, theme: highlighter::Theme) -> Self {
-        self.highlight_theme = theme;
         self
     }
 
@@ -885,12 +1262,7 @@ impl<'a, Message> SqlEditor<'a, Message> {
         (first, last)
     }
 
-    fn shape_line<R>(
-        &self,
-        line: &str,
-        highlights: &[(Range<usize>, text::highlighter::Format<Font>)],
-        hint: Option<f32>,
-    ) -> R::Paragraph
+    fn shape_line<R>(&self, line: &str, highlights: &[HighlightSpan], hint: Option<f32>) -> R::Paragraph
     where
         R: text::Renderer<Font = Font>,
     {
@@ -910,9 +1282,7 @@ impl<'a, Message> SqlEditor<'a, Message> {
             });
         }
 
-        let has_formatting = highlights
-            .iter()
-            .any(|(_, fmt)| fmt.color.is_some() || fmt.font.is_some());
+        let has_formatting = highlights.iter().any(|s| s.kind.color().is_some());
         if (!has_formatting || highlights.is_empty()) && line.is_ascii() {
             return R::Paragraph::with_text(Text {
                 content: line,
@@ -931,18 +1301,11 @@ impl<'a, Message> SqlEditor<'a, Message> {
 
         let spans: Vec<text::Span<'_, (), Font>> = highlights
             .iter()
-            .filter_map(|(range, format)| {
-                let slice = line.get(range.start..range.end)?;
+            .filter_map(|hl| {
+                let slice = line.get(hl.range.start..hl.range.end)?;
                 let mut span = text::Span::new(slice);
-                if let Some(color) = format.color {
+                if let Some(color) = hl.kind.color() {
                     span = span.color(color);
-                }
-                if let Some(font) = format.font {
-                    span = span.font(Font {
-                        weight: font.weight,
-                        style: font.style,
-                        ..self.font
-                    });
                 }
                 Some(span)
             })
@@ -1014,36 +1377,59 @@ impl<'a, Message> SqlEditor<'a, Message> {
         state.shaped_hint = hint;
     }
 
-    fn sync_highlighter<P>(&self, state: &mut State<P>) {
-        if state.highlighter.is_some() && state.highlight_theme == Some(self.highlight_theme) {
-            return;
-        }
-        let settings = highlighter::Settings {
-            theme: self.highlight_theme,
-            token: String::from("sql"),
-        };
-        if let Some(hl) = &mut state.highlighter {
-            hl.update(&settings);
-        } else {
-            state.highlighter = Some(highlighter::Highlighter::new(&settings));
-        }
-        state.highlight_theme = Some(self.highlight_theme);
-        state.highlights.clear();
-        state.paragraphs.clear();
-    }
-
     fn sync_content<P>(&self, state: &mut State<P>) {
         let rev = self.content.revision();
         let line_count = self.content.line_count();
 
         if state.content_rev != Some(rev) {
-            let common = state.line_revs.len().min(line_count);
-            let mut first_changed = common;
-            for i in 0..common {
-                if state.line_revs[i] != self.content.line_revision(i) {
-                    first_changed = i;
-                    break;
+            let old_len = state.line_revs.len();
+            if state.highlights.len() != old_len {
+                state.highlights.resize_with(old_len, || None);
+                state.highlight_dirty_from = 0;
+                state.highlighted_up_to = 0;
+            }
+            if state.paragraphs.len() != old_len {
+                state.paragraphs.resize_with(old_len, || None);
+            }
+
+            let min_len = old_len.min(line_count);
+            let mut prefix = 0;
+            while prefix < min_len && state.line_revs[prefix] == self.content.line_revision(prefix)
+            {
+                prefix += 1;
+            }
+
+            let mut suffix = 0;
+            while prefix + suffix < min_len
+                && state.line_revs[old_len - 1 - suffix]
+                    == self.content.line_revision(line_count - 1 - suffix)
+            {
+                suffix += 1;
+            }
+
+            let old_mid_end = old_len - suffix;
+            let new_mid_end = line_count - suffix;
+            let old_mid_len = old_mid_end - prefix;
+            let new_mid_len = new_mid_end - prefix;
+
+            if old_mid_len > 0 || new_mid_len > 0 {
+                state.highlights.splice(
+                    prefix..old_mid_end,
+                    std::iter::repeat_with(|| None).take(new_mid_len),
+                );
+                state.paragraphs.splice(
+                    prefix..old_mid_end,
+                    std::iter::repeat_with(|| None).take(new_mid_len),
+                );
+
+                if state.highlighted_up_to > old_mid_end {
+                    state.highlighted_up_to = state.highlighted_up_to - old_mid_len + new_mid_len;
+                } else if state.highlighted_up_to > prefix {
+                    state.highlighted_up_to = prefix;
                 }
+
+                state.highlight_dirty_from = state.highlight_dirty_from.min(prefix);
+                state.highlight_dirty_until = state.highlight_dirty_until.max(new_mid_end);
             }
 
             state.line_revs.clear();
@@ -1054,33 +1440,13 @@ impl<'a, Message> SqlEditor<'a, Message> {
                 max_chars = max_chars.max(self.content.line(i).map_or(0, str::len));
             }
             state.max_line_width = max_chars as f32 * state.char_width;
-
-            state.highlights.resize_with(line_count, || None);
-            state.paragraphs.resize_with(line_count, || None);
-
-            if first_changed < line_count {
-                if let Some(hl) = &mut state.highlighter
-                    && first_changed < hl.current_line()
-                {
-                    hl.change_line(first_changed);
-                }
-                for slot in &mut state.highlights[first_changed..line_count] {
-                    *slot = None;
-                }
-                for slot in &mut state.paragraphs[first_changed..line_count] {
-                    *slot = None;
-                }
-            } else if let Some(hl) = &mut state.highlighter
-                && hl.current_line() > line_count
-            {
-                hl.change_line(line_count);
-            }
-
             state.content_rev = Some(rev);
         }
 
         if state.highlights.len() != line_count {
             state.highlights.resize_with(line_count, || None);
+            state.highlight_dirty_from = 0;
+            state.highlighted_up_to = 0;
         }
         if state.paragraphs.len() != line_count {
             state.paragraphs.resize_with(line_count, || None);
@@ -1088,20 +1454,63 @@ impl<'a, Message> SqlEditor<'a, Message> {
     }
 
     fn highlight_until<P>(&self, state: &mut State<P>, target_line: usize) {
-        let Some(hl) = &mut state.highlighter else {
-            return;
-        };
         let line_count = self.content.line_count();
-        let end = target_line.min(line_count.saturating_sub(1));
-        while hl.current_line() <= end {
-            let idx = hl.current_line();
-            let line = self.content.line(idx).unwrap_or("");
-            let spans: HighlightSpans = hl
-                .highlight_line(line)
-                .map(|(range, highlight)| (range, highlight.to_format()))
-                .collect();
-            state.highlights[idx] = Some(spans);
+        if line_count == 0 {
+            return;
         }
+        let end = target_line.min(line_count - 1);
+        let mut i = state.highlight_dirty_from;
+        if i > end {
+            return;
+        }
+
+        let mut cur_state = if i == 0 {
+            LexState::Normal
+        } else {
+            state.highlights[i - 1]
+                .as_ref()
+                .map_or(LexState::Normal, |h| h.out_state.clone())
+        };
+
+        while i <= end {
+            if let Some(existing) = &state.highlights[i] {
+                if existing.in_state == cur_state {
+                    if i >= state.highlight_dirty_until && state.highlighted_up_to > i {
+                        i = state.highlighted_up_to;
+                        if i > end {
+                            break;
+                        }
+                        cur_state = state.highlights[i - 1]
+                            .as_ref()
+                            .map_or(LexState::Normal, |h| h.out_state.clone());
+                        continue;
+                    }
+                    cur_state = existing.out_state.clone();
+                    i += 1;
+                    continue;
+                }
+                let line = self.content.line(i).unwrap_or("");
+                let new_hl = lex_sql_line(line, &cur_state);
+                if new_hl.spans != existing.spans {
+                    state.paragraphs[i] = None;
+                }
+                cur_state = new_hl.out_state.clone();
+                state.highlights[i] = Some(new_hl);
+                i += 1;
+            } else {
+                let line = self.content.line(i).unwrap_or("");
+                let new_hl = lex_sql_line(line, &cur_state);
+                cur_state = new_hl.out_state.clone();
+                state.highlights[i] = Some(new_hl);
+                i += 1;
+            }
+        }
+
+        state.highlight_dirty_from = i;
+        if i >= state.highlight_dirty_until {
+            state.highlight_dirty_until = 0;
+        }
+        state.highlighted_up_to = state.highlighted_up_to.max(i);
     }
 
     fn ensure_line_shaped<R>(
@@ -1119,8 +1528,8 @@ impl<'a, Message> SqlEditor<'a, Message> {
         let spans = state
             .highlights
             .get(index)
-            .and_then(Option::as_deref)
-            .unwrap_or(&[]);
+            .and_then(Option::as_ref)
+            .map_or(&[][..], |h| h.spans.as_slice());
         let paragraph = self.shape_line::<R>(line, spans, hint);
         state.max_line_width = state.max_line_width.max(paragraph.min_width());
         state.paragraphs[index] = Some(paragraph);
@@ -1131,7 +1540,6 @@ impl<'a, Message> SqlEditor<'a, Message> {
         R: text::Renderer<Font = Font>,
     {
         self.sync_metrics::<R>(state, hint);
-        self.sync_highlighter(state);
         self.sync_content(state);
 
         let line_count = self.content.line_count();
@@ -1299,9 +1707,10 @@ struct State<P> {
     scroll: Point,
     char_width: f32,
     paragraphs: Vec<Option<P>>,
-    highlighter: Option<highlighter::Highlighter>,
-    highlight_theme: Option<highlighter::Theme>,
-    highlights: Vec<Option<HighlightSpans>>,
+    highlights: Vec<Option<LineHighlight>>,
+    highlight_dirty_from: usize,
+    highlight_dirty_until: usize,
+    highlighted_up_to: usize,
     line_revs: Vec<u64>,
     content_rev: Option<u64>,
     max_line_width: f32,
@@ -1327,9 +1736,10 @@ impl<P> Default for State<P> {
             scroll: Point::ORIGIN,
             char_width: 8.0,
             paragraphs: Vec::new(),
-            highlighter: None,
-            highlight_theme: None,
             highlights: Vec::new(),
+            highlight_dirty_from: 0,
+            highlight_dirty_until: 0,
+            highlighted_up_to: 0,
             line_revs: Vec::new(),
             content_rev: None,
             max_line_width: 0.0,
@@ -2082,5 +2492,128 @@ where
 {
     fn from(editor: SqlEditor<'a, Message>) -> Self {
         Element::new(editor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_full_coverage(line: &str, hl: &LineHighlight) {
+        let mut cursor = 0;
+        for span in &hl.spans {
+            assert_eq!(span.range.start, cursor, "gap or overlap in {line:?}");
+            assert!(span.range.start < span.range.end);
+            assert!(line.is_char_boundary(span.range.start));
+            assert!(line.is_char_boundary(span.range.end));
+            cursor = span.range.end;
+        }
+        assert_eq!(cursor, line.len(), "spans did not cover full line {line:?}");
+    }
+
+    #[test]
+    fn keyword_and_type_tables_are_sorted() {
+        assert!(SQL_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+        assert!(SQL_TYPES.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn lexes_basic_sql_and_multiline_states() {
+        let line = "SELECT count(id), $1::bigint FROM \"users\" WHERE name = 'O''Brien' -- note";
+        let hl = lex_sql_line(line, &LexState::Normal);
+        assert_full_coverage(line, &hl);
+        assert_eq!(hl.out_state, LexState::Normal);
+        assert!(hl.spans.iter().any(|s| s.kind == TokenKind::Keyword && &line[s.range.clone()] == "SELECT"));
+        assert!(hl.spans.iter().any(|s| s.kind == TokenKind::Function && &line[s.range.clone()] == "count"));
+        assert!(hl.spans.iter().any(|s| s.kind == TokenKind::Parameter && &line[s.range.clone()] == "$1"));
+        assert!(hl.spans.iter().any(|s| s.kind == TokenKind::Type && &line[s.range.clone()] == "bigint"));
+        assert!(hl.spans.iter().any(|s| s.kind == TokenKind::String && &line[s.range.clone()] == "'O''Brien'"));
+        assert!(hl.spans.iter().any(|s| s.kind == TokenKind::Comment && &line[s.range.clone()] == "-- note"));
+
+        // Nested block comments.
+        let l1 = lex_sql_line("/* outer /* inner", &LexState::Normal);
+        assert_eq!(l1.out_state, LexState::BlockComment(2));
+        let l2 = lex_sql_line("still comment */", &l1.out_state);
+        assert_eq!(l2.out_state, LexState::BlockComment(1));
+        let l3 = lex_sql_line("done */ SELECT 1", &l2.out_state);
+        assert_eq!(l3.out_state, LexState::Normal);
+        assert!(l3.spans.iter().any(|s| s.kind == TokenKind::Keyword));
+
+        // Dollar-quoted strings.
+        let d1 = lex_sql_line("AS $body$ BEGIN", &LexState::Normal);
+        assert_eq!(d1.out_state, LexState::DollarQuote("body".into()));
+        let d2 = lex_sql_line("RETURN 1; $body$;", &d1.out_state);
+        assert_eq!(d2.out_state, LexState::Normal);
+    }
+
+    #[test]
+    fn incremental_invalidation_only_touches_changed_line() {
+        let sql: String = (0..50)
+            .map(|i| format!("SELECT id FROM users WHERE id = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut content = Content::with_text(&sql);
+        let mut state: State<u64> = State::default();
+
+        // Initial highlight + pretend all 50 lines have cached paragraphs.
+        {
+            let editor = SqlEditor::new(&content, |_: Action| ());
+            editor.sync_content(&mut state);
+            editor.highlight_until(&mut state, 49);
+            for (i, slot) in state.paragraphs.iter_mut().enumerate() {
+                *slot = Some(i as u64);
+            }
+        }
+
+        // Single-line edit on line 0: only paragraph 0 should be invalidated.
+        content.perform(Action::Type(" ".into()));
+        {
+            let editor = SqlEditor::new(&content, |_: Action| ());
+            editor.sync_content(&mut state);
+            editor.highlight_until(&mut state, 49);
+        }
+        assert_eq!(state.paragraphs[0], None);
+        for i in 1..50 {
+            assert_eq!(state.paragraphs[i], Some(i as u64), "line {i} should keep cached paragraph");
+        }
+
+        // Opening a block comment on line 0 invalidates downstream paragraphs.
+        content.perform(Action::Type("/*".into()));
+        {
+            let editor = SqlEditor::new(&content, |_: Action| ());
+            editor.sync_content(&mut state);
+            editor.highlight_until(&mut state, 49);
+        }
+        for i in 0..50 {
+            assert_eq!(state.paragraphs[i], None, "line {i} should be invalidated by unclosed /*");
+        }
+        assert_eq!(
+            state.highlights[49].as_ref().map(|h| &h.out_state),
+            Some(&LexState::BlockComment(1))
+        );
+
+        // Refill paragraphs, then press Enter on line 0: shifted lines keep their paragraphs.
+        for (i, slot) in state.paragraphs.iter_mut().enumerate() {
+            *slot = Some(100 + i as u64);
+        }
+        content.perform(Action::Click {
+            pos: Pos { line: 0, col: 0 },
+            select: false,
+        });
+        content.perform(Action::Enter);
+        {
+            let editor = SqlEditor::new(&content, |_: Action| ());
+            editor.sync_content(&mut state);
+            editor.highlight_until(&mut state, 50);
+        }
+        assert_eq!(state.paragraphs[0], None);
+        assert_eq!(state.paragraphs[1], None);
+        for i in 2..51 {
+            assert_eq!(
+                state.paragraphs[i],
+                Some(100 + (i - 1) as u64),
+                "shifted line {i} should retain its cached paragraph"
+            );
+        }
     }
 }
